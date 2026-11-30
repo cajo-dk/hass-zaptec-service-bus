@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Retrieve fresh Zaptec Service Bus messaging connection details."""
+"""Retrieve fresh Zaptec AMQP messaging connection details."""
 
 from __future__ import annotations
 
@@ -42,8 +42,8 @@ def _request_json(
         guidance = ""
         if operation == "messaging connection details" and exc.code == 500:
             guidance = (
-                ". Verify that the UUID is a User Group ID (not an installation "
-                "or charger ID), messaging subscriptions are enabled for that group, "
+                ". Verify that the UUID matches the selected installation or user "
+                "group, messaging subscriptions are enabled for it, "
                 "and the account has Owner or Service permission"
             )
         raise ZaptecApiError(
@@ -85,10 +85,11 @@ def get_access_token(username: str, password: str, timeout: float) -> str:
 
 
 def get_messaging_connection_details(
-    user_group_id: str, access_token: str, timeout: float
+    resource_id: str, access_token: str, timeout: float, *, installation: bool = False
 ) -> dict[str, Any]:
+    resource = "installation" if installation else "userGroups"
     endpoint = (
-        f"{API_BASE_URL}/api/userGroups/{user_group_id}/messagingConnectionDetails"
+        f"{API_BASE_URL}/api/{resource}/{resource_id}/messagingConnectionDetails"
     )
     request = urllib.request.Request(
         endpoint,
@@ -109,8 +110,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "user_group_id",
         nargs="?",
-        default=os.getenv("ZAPTEC_USER_GROUP_ID"),
         help="Zaptec user group UUID (or set ZAPTEC_USER_GROUP_ID)",
+    )
+    parser.add_argument(
+        "--installation-id",
+        help="Installation UUID for an existing installation-level subscription",
     )
     parser.add_argument(
         "--username",
@@ -128,21 +132,30 @@ def parse_args() -> argparse.Namespace:
         default=30.0,
         help="HTTP timeout in seconds (default: 30)",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.installation_id and args.user_group_id:
+        parser.error("provide either --installation-id or user_group_id, not both")
+    if not args.installation_id and not args.user_group_id:
+        args.installation_id = os.getenv("ZAPTEC_INSTALLATION_ID")
+        if not args.installation_id:
+            args.user_group_id = os.getenv("ZAPTEC_USER_GROUP_ID")
+    return args
 
 
 def main() -> int:
     args = parse_args()
-    if not args.user_group_id:
+    resource_id = args.installation_id or args.user_group_id
+    if not resource_id:
         print(
-            "error: provide user_group_id or set ZAPTEC_USER_GROUP_ID",
+            "error: provide --installation-id or user_group_id "
+            "(or set ZAPTEC_INSTALLATION_ID or ZAPTEC_USER_GROUP_ID)",
             file=sys.stderr,
         )
         return 2
     try:
-        user_group_id = str(uuid.UUID(args.user_group_id))
+        resource_id = str(uuid.UUID(resource_id))
     except ValueError:
-        print("error: user_group_id must be a valid UUID", file=sys.stderr)
+        print("error: installation or user group ID must be a valid UUID", file=sys.stderr)
         return 2
     if args.timeout <= 0:
         print("error: --timeout must be greater than zero", file=sys.stderr)
@@ -164,7 +177,8 @@ def main() -> int:
             access_token = get_access_token(username, password, args.timeout)
 
         details = get_messaging_connection_details(
-            user_group_id, access_token, args.timeout
+            resource_id, access_token, args.timeout,
+            installation=bool(args.installation_id),
         )
     except (ZaptecApiError, KeyboardInterrupt) as exc:
         if isinstance(exc, KeyboardInterrupt):

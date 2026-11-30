@@ -22,6 +22,12 @@ else:
 PY
 }
 
+export ZAPTEC_SUBSCRIPTION_MODE="$(read_option zaptec_subscription_mode)"
+# Existing installations may not yet have the newly added option.
+export ZAPTEC_SUBSCRIPTION_MODE="${ZAPTEC_SUBSCRIPTION_MODE:-service_bus}"
+export ZAPTEC_INSTALLATION_ID="$(read_option zaptec_installation_id)"
+export ZAPTEC_USERNAME="$(read_option zaptec_username)"
+export ZAPTEC_PASSWORD="$(read_option zaptec_password)"
 export AZURE_SERVICE_BUS_CONNECTION_STRING="$(read_option azure_service_bus_connection_string)"
 export AZURE_SERVICE_BUS_TOPIC_NAME="$(read_option azure_service_bus_topic_name)"
 export AZURE_SERVICE_BUS_SUBSCRIPTION_NAME="$(read_option azure_service_bus_subscription_name)"

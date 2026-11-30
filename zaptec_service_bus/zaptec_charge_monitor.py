@@ -5,6 +5,8 @@ import sys
 import threading
 import time
 import math
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -360,13 +362,17 @@ def try_extract_json_from_bytes(raw: bytes) -> Any | None:
 
 
 def decode_message_body(message: Any) -> Any:
-    try:
+    if isinstance(message.body, dict):
+        return message.body
+    if isinstance(message.body, (bytes, bytearray)):
+        raw = bytes(message.body)
+    elif isinstance(message.body, str):
+        raw = message.body.encode("utf-8")
+    else:
         raw = b"".join(
             part if isinstance(part, (bytes, bytearray)) else str(part).encode("utf-8")
             for part in message.body
         )
-    except TypeError:
-        raw = str(message.body).encode("utf-8")
 
     extracted = try_extract_json_from_bytes(raw)
     if extracted is not None:
@@ -588,6 +594,47 @@ def process_message(
     log_line(log_level, "DEBUG", json.dumps(outgoing, indent=2, default=str))
 
 
+@contextmanager
+def service_bus_receiver(connection_string, topic_name, subscription_name, receive_mode, transport_type):
+    with ServiceBusClient.from_connection_string(
+        connection_string, transport_type=transport_type,
+    ) as client:
+        with client.get_subscription_receiver(
+            topic_name=topic_name, subscription_name=subscription_name,
+            receive_mode=receive_mode,
+        ) as receiver:
+            yield receiver
+
+
+def configured_receiver():
+    """Validate settings once; return a factory called before every connection."""
+    mode = os.getenv("ZAPTEC_SUBSCRIPTION_MODE", "service_bus").strip().lower()
+    if mode == "installation":
+        try:
+            import proton  # noqa: F401 - validate native dependency before startup
+        except ImportError as exc:
+            raise ValueError("Installation mode requires python-qpid-proton; use the Linux Docker image or WSL") from exc
+        from zaptec_amqp import installation_receiver
+
+        installation_id = str(uuid.UUID(require_env("ZAPTEC_INSTALLATION_ID")))
+        username = require_env("ZAPTEC_USERNAME")
+        password = os.getenv("ZAPTEC_PASSWORD", "")
+        if not password:
+            raise ValueError("Missing required environment variable: ZAPTEC_PASSWORD")
+        # Installation mode always uses explicit acknowledgement after processing.
+        return lambda: installation_receiver(installation_id, username, password), True
+    if mode != "service_bus":
+        raise ValueError("ZAPTEC_SUBSCRIPTION_MODE must be installation or service_bus")
+    connection_string = require_env("AZURE_SERVICE_BUS_CONNECTION_STRING")
+    topic_name = require_env("AZURE_SERVICE_BUS_TOPIC_NAME")
+    subscription_name = require_env("AZURE_SERVICE_BUS_SUBSCRIPTION_NAME")
+    receive_mode = parse_receive_mode(os.getenv("AZURE_SERVICE_BUS_RECEIVE_MODE", "peek_lock"))
+    transport_type = parse_transport_type(os.getenv("AZURE_SERVICE_BUS_TRANSPORT", "amqp"))
+    return lambda: service_bus_receiver(
+        connection_string, topic_name, subscription_name, receive_mode, transport_type
+    ), receive_mode == ServiceBusReceiveMode.PEEK_LOCK
+
+
 def main() -> int:
     config_file = os.getenv("CONFIG_FILE")
     if config_file:
@@ -597,12 +644,10 @@ def main() -> int:
     else:
         load_dotenv(".env")
 
-    connection_string = require_env("AZURE_SERVICE_BUS_CONNECTION_STRING")
-    topic_name = require_env("AZURE_SERVICE_BUS_TOPIC_NAME")
-    subscription_name = require_env("AZURE_SERVICE_BUS_SUBSCRIPTION_NAME")
+    open_receiver, acknowledge = configured_receiver()
     max_wait_time = env_int("AZURE_SERVICE_BUS_MAX_WAIT_TIME", 5)
-    receive_mode = parse_receive_mode(os.getenv("AZURE_SERVICE_BUS_RECEIVE_MODE", "peek_lock"))
-    transport_type = parse_transport_type(os.getenv("AZURE_SERVICE_BUS_TRANSPORT", "amqp"))
+    if not 1 <= max_wait_time <= 120:
+        raise ValueError("AZURE_SERVICE_BUS_MAX_WAIT_TIME must be between 1 and 120")
 
     discovery_prefix = os.getenv("MQTT_DISCOVERY_PREFIX", "homeassistant").strip("/")
     discovery_enabled = env_bool("MQTT_DISCOVERY_ENABLED", True)
@@ -664,82 +709,76 @@ def main() -> int:
         while not stop_requested:
             reconnect_required = False
             try:
-                log_line(log_level, "INFO", f"Connecting to Service Bus topic {topic_name}/{subscription_name}...")
-                with ServiceBusClient.from_connection_string(
-                    connection_string,
-                    transport_type=transport_type,
-                ) as sb_client:
-                    with sb_client.get_subscription_receiver(
-                        topic_name=topic_name,
-                        subscription_name=subscription_name,
-                        receive_mode=receive_mode,
-                    ) as receiver:
-                        log_line(log_level, "INFO", "Listening for messages. Press Ctrl-C to stop.")
-                        reconnect_delay_seconds = 1.0
+                log_line(log_level, "INFO", "Connecting to Zaptec messaging...")
+                with open_receiver() as receiver:
+                    log_line(log_level, "INFO", "Listening for messages. Press Ctrl-C to stop.")
 
-                        while not stop_requested:
+                    while not stop_requested:
+                        try:
+                            messages = receiver.receive_messages(
+                                max_message_count=10,
+                                max_wait_time=max_wait_time,
+                            )
+                            reconnect_delay_seconds = 1.0
+                            write_heartbeat(heartbeat_file)
+                            if not startup_logged:
+                                log_line(log_level, "INFO", "Zaptec app started successfully; MQTT and Zaptec messaging connected.")
+                                startup_logged = True
+                        except Exception as err:
+                            reconnect_required = True
+                            log_line(
+                                log_level,
+                                "ERROR",
+                                f"Zaptec messaging receive failed ({type(err).__name__}).",
+                            )
+                            break
+
+                        if not messages:
+                            continue
+
+                        for message in messages:
                             try:
-                                messages = receiver.receive_messages(
-                                    max_message_count=10,
-                                    max_wait_time=max_wait_time,
+                                process_message(
+                                    message=message,
+                                    mqtt_client=mqtt_client,
+                                    published_discovery=published_discovery,
+                                    charger_state_cache=charger_state_cache,
+                                    discovery_prefix=discovery_prefix,
+                                    base_topic=base_topic,
+                                    retain=retain,
+                                    log_level=log_level,
+                                    discovery_enabled=discovery_enabled,
                                 )
-                                write_heartbeat(heartbeat_file)
-                                if not startup_logged:
-                                    log_line(log_level, "INFO", "Zaptec app started successfully; MQTT and Service Bus connected.")
-                                    startup_logged = True
                             except Exception as err:
-                                reconnect_required = True
                                 log_line(
                                     log_level,
                                     "ERROR",
-                                    f"Service Bus receive failed ({type(err).__name__}): {err}",
+                                    f"Message processing failed ({type(err).__name__}): {err}",
                                 )
-                                break
-
-                            if not messages:
+                                if acknowledge:
+                                    receiver.abandon_message(message)
                                 continue
 
-                            for message in messages:
+                            if acknowledge:
                                 try:
-                                    process_message(
-                                        message=message,
-                                        mqtt_client=mqtt_client,
-                                        published_discovery=published_discovery,
-                                        charger_state_cache=charger_state_cache,
-                                        discovery_prefix=discovery_prefix,
-                                        base_topic=base_topic,
-                                        retain=retain,
-                                        log_level=log_level,
-                                        discovery_enabled=discovery_enabled,
-                                    )
+                                    receiver.complete_message(message)
                                 except Exception as err:
+                                    reconnect_required = True
                                     log_line(
                                         log_level,
                                         "ERROR",
-                                        f"Message processing failed ({type(err).__name__}): {err}",
+                                        f"Zaptec message completion failed ({type(err).__name__}).",
                                     )
-                                    continue
+                                    break
 
-                                if receive_mode == ServiceBusReceiveMode.PEEK_LOCK:
-                                    try:
-                                        receiver.complete_message(message)
-                                    except Exception as err:
-                                        reconnect_required = True
-                                        log_line(
-                                            log_level,
-                                            "ERROR",
-                                            f"Service Bus message completion failed ({type(err).__name__}): {err}",
-                                        )
-                                        break
-
-                            if reconnect_required:
-                                break
+                        if reconnect_required:
+                            break
             except Exception as err:
                 reconnect_required = True
                 log_line(
                     log_level,
                     "ERROR",
-                    f"Service Bus connection failed ({type(err).__name__}): {err}",
+                    f"Zaptec messaging connection failed ({type(err).__name__}).",
                 )
 
             if stop_requested:
@@ -749,7 +788,7 @@ def main() -> int:
                 log_line(
                     log_level,
                     "INFO",
-                    f"Reconnecting to Service Bus in {reconnect_delay_seconds:.0f}s...",
+                    f"Reconnecting to Zaptec messaging in {reconnect_delay_seconds:.0f}s...",
                 )
                 sleep_with_shutdown_check(reconnect_delay_seconds, lambda: stop_requested)
                 reconnect_delay_seconds = min(reconnect_delay_seconds * 2, max_reconnect_delay_seconds)
