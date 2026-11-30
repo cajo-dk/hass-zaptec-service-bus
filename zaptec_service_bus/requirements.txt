@@ -1,4 +1,6 @@
 # Stable direct and transitive dependencies verified 2026-11-12.
+# Installation AMQP client verified from PyPI 2026-11-30; built on Linux.
+python-qpid-proton==0.41.1; sys_platform == "linux"
 azure-core==1.41.0
 azure-servicebus==7.15.0
 certifi==2026.10.23

@@ -1,6 +1,48 @@
 # Zaptec Service Bus Monitor
 
-Version: `0.2.2`
+Version: `0.3.0`
+
+## Installation AMQP migration (FR #1)
+
+Existing installation-level subscriptions can use standard AMQP 1.0 through
+Apache Qpid Proton. Set these environment variables in `config/config.env` for
+Docker (or `.env` for direct execution):
+
+```text
+ZAPTEC_SUBSCRIPTION_MODE=installation
+ZAPTEC_INSTALLATION_ID=<installation-uuid>
+ZAPTEC_USERNAME=<Zaptec-email>
+ZAPTEC_PASSWORD=<Zaptec-password>
+```
+
+In Home Assistant app configuration, use the corresponding lowercase options:
+`zaptec_subscription_mode`, `zaptec_installation_id`, `zaptec_username`, and
+`zaptec_password`. Set the mode to `installation`, then rebuild/update the app.
+Keep credentials in local configuration, outside Git.
+
+This mode fetches an OAuth token and installation `messagingConnectionDetails`
+before every connection attempt, including reconnects. Host, port, username,
+password, topic and subscription all come from that fresh response. The AMQP
+receiver uses TLS with hostname verification and SASL PLAIN; non-TLS responses
+are rejected. There are no Azure SDK connections or internal Proton reconnects
+in installation mode. Messages are acknowledged after processing; failures are
+released. MQTT discovery/payloads, Monta polling and heartbeat behavior remain.
+
+The default `service_bus` mode preserves existing User Group subscriptions and
+their `AZURE_SERVICE_BUS_*` settings. Installation mode ignores those connection
+settings, including receive mode and WebSocket transport; it uses AMQP over TLS
+and explicit acknowledgement. `AZURE_SERVICE_BUS_MAX_WAIT_TIME` still controls
+the polling interval (1–120 seconds). Shutdown waits for an active API/connect
+operation (up to 30 seconds per operation) or the current receive poll.
+
+Proton requires Linux in this project. Both Docker images compile its native
+extension; Windows users should use Docker or WSL for installation mode.
+After deploying, verify the startup success log, retained MQTT state, and a
+forced reconnect. Live Zaptec host migration behavior requires operational
+verification with account credentials.
+
+See [FR #1](https://github.com/cajo-dk/hass-zaptec-service-bus/issues/1) and
+[Zaptec's migration notice](https://help.zaptec.com/news-corner/installation-level-message-subscriptions-migration-to-amqp-1-0).
 
 ## Dependency update (12 November 2026)
 
@@ -159,7 +201,7 @@ This repository provides two ways to run the same Zaptec-to-MQTT bridge:
 
 - Runs as a Home Assistant add-on (`zaptec_service_bus`).
 - Reads all settings from the add-on Configuration tab.
-- Subscribes to an Azure Service Bus topic/subscription over AMQP.
+- Subscribes using standard AMQP 1.0 for installations or Azure Service Bus for User Groups.
 - Decodes Zaptec binary-wrapped JSON payloads.
 - Maps `StateId 710` values to sensor `state`:
   - `1 -> disconnected`
@@ -194,9 +236,11 @@ This repository provides two ways to run the same Zaptec-to-MQTT bridge:
 
 These map directly to runtime env vars consumed by the monitor:
 
-- `azure_service_bus_connection_string` (required)
-- `azure_service_bus_topic_name` (required)
-- `azure_service_bus_subscription_name` (required)
+- `zaptec_subscription_mode` (`service_bus` by default, or `installation`)
+- `zaptec_installation_id`, `zaptec_username`, `zaptec_password` (required in installation mode)
+- `azure_service_bus_connection_string` (required in service_bus mode)
+- `azure_service_bus_topic_name` (required in service_bus mode)
+- `azure_service_bus_subscription_name` (required in service_bus mode)
 - `azure_service_bus_max_wait_time` (default `5`)
 - `azure_service_bus_receive_mode` (`peek_lock` or `receive_and_delete`)
 - `azure_service_bus_transport` (`amqp`, `amqp_over_websocket`, `aqmp`)
@@ -239,7 +283,20 @@ Message payload logging is only emitted when `log_level` is set to `DEBUG`.
 ## Refresh Zaptec Messaging Credentials
 
 `get_zaptec_messaging_credentials.py` requests a short-lived Zaptec bearer token
-and then retrieves fresh AMQP/Service Bus connection details for a user group.
+and then retrieves fresh AMQP/Service Bus connection details for an installation
+or a user group. For an existing installation-level subscription, run:
+
+```powershell
+python .\get_zaptec_messaging_credentials.py --installation-id <installation-uuid>
+```
+
+You can alternatively set `ZAPTEC_INSTALLATION_ID`. Explicit command-line IDs
+take precedence over environment variables. Installation subscriptions require a
+standard AMQP 1.0 client and fresh connection details before every connection,
+including reconnects. Configure the monitor with `ZAPTEC_SUBSCRIPTION_MODE=installation`
+to use the migrated client.
+
+For a user group:
 The username can be supplied by environment variable, while the password is
 prompted without echoing it:
 
@@ -292,7 +349,7 @@ New-Item -ItemType Directory -Force config
 Copy-Item config/config.env.example config/config.env
 ```
 
-2. Fill in the Azure Service Bus and MQTT values in `config/config.env`.
+2. Select the subscription mode and fill in its credentials plus the MQTT values in `config/config.env`.
 3. Build and run:
 
 ```powershell
